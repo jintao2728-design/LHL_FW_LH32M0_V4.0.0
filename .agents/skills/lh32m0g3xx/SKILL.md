@@ -22,7 +22,7 @@ description: >-
 3. **官方工程与模板**：`Example/LH32M0G3x/*` 与 `Application/LH32M0Gx/{FreeRTOS,IAP_Bootloader}` 目录下对应的具体例程与工程（按最接近的外设/业务形态直接实读参考，勿局限于单一模板）。
 4. **芯片参考手册与 Datasheet**：`docs/LHLX-3-RM-001 LH32M0G3XX Reference Manual_CN_PreB.pdf`（寄存器原理与预发布版手册参考）；若具体封装脚位或电气极限未在仓库载明，必须显式标注假设，禁止凭通用 M0+/STM32 经验编造。
 
-## 8 条芯片与 SDK 硬红线
+## 9 条芯片与 SDK 硬红线
 
 1. **上电 IWDG 与低功耗防锁死**：IWDG 上电默认使能且约 **20 秒复位**，`main()` 第一条有效语句必须是 `LHL_IWDG_Stop()` 或显式喂狗；涉及 `DeepSleep`/`Shutdown` 时，最开头须保留 `LHL_Delay_uS(1000000)` 防止烧录口锁死。
 2. **库隔离与头文件唯一入口**：应用层（`main.c`、`lh32m0xx_it.c`）统一 `#include "lh32m0xx_lhl.h"`；严禁混用 STM32 HAL/SPL 符号；**永不修改 `Drivers/LHL/**` 与 `Device/**`**（SDK Bug 一律在应用层绕行）。
@@ -36,13 +36,14 @@ description: >-
    - `LHL_DAC_Init()` 前须清零或显式填满全部 8 个字段（内部无掩码覆写 `CTRL`）。
 7. **引脚与模拟回流防冲突**：保留 `P2.3(SWCLK)` / `P2.4(SWDIO)`；模拟脚（`AIN0~11`、`FB`、`FILTER`、`DAC`、`LOOPN`）不做数字 GPIO 初始化；`IEXC` 仅支持 `AIN2/3/4/5/7/8/10/11`；`IEXC` 回流（`AGND`）与 DAC 4-20mA 环路回流（`LOOPN`）必须物理分离。详见 [hardware-and-analog-notes.md](./references/hardware-and-analog-notes.md)。
 8. **无 API 功能的寄存器直操**：对于 OWI（`pOWI` 无 `.c` 驱动，**无任何 `LHL_OWI_*` API**）、DAC 管脚监测、ADC 比较器阈值或绕行 SDK Bug 时，先核对 `Device/LH32M0G3x/lh32m0g3x.h` 位宏并标注寄存器/手册依据，不自创 `LHL_*` 函数名。
+9. **返回值必查**：凡返回 `LHL_StatusTypeDef` 的 `LHL_*_Init/Config/Start` 调用，必须检查返回值（`!= LHL_OK` 时停机、重试或显式报错），禁止裸调、禁止 `(void)` 丢弃；`LHL_SysTick_Init`、`LHL_UART_Init` 等基础初始化同样适用，不得因「不会失败」豁免。
 
 ## 模式路由
 
 | 模式 | 触发场景 | 执行路径 |
 |---|---|---|
 | **开发/生成** | 新建例程、新增驱动、多外设组合 | 1. 查 [docs-and-examples-map.md](./references/docs-and-examples-map.md) 实读对应 `docs/` 与最接近例程；<br>2. 查 `docs/01_芯片资源与冲突检查表.md` 落时钟、引脚 AF、DMA/DMAMUX、NVIC 分配；<br>3. 新工程先跑 `tools/New-ExampleFromTemplate.ps1`，用到 `MIO`/`XLINK`/`qfplib` 时按 [keil-build-and-toolchain.md](./references/keil-build-and-toolchain.md) 补齐 `.uvprojx`；<br>4. 写代码后执行“验证闭环”。 |
-| **代码审查** | Review 现有工程或补丁 | 1. 运行 `scripts/Check-Lh32Project.ps1`；<br>2. 对照 8 条硬红线与 [sdk-errata-and-blocklist.md](./references/sdk-errata-and-blocklist.md) 逐项核查；<br>3. 分「必须修复 / 建议改进」输出带文件行号与替代方案的结论，不擅自重写未要求改动的模块。 |
+| **代码审查** | Review 现有工程或补丁 | 1. 运行 `scripts/Check-Lh32Project.ps1`；<br>2. 对照 9 条硬红线与 [sdk-errata-and-blocklist.md](./references/sdk-errata-and-blocklist.md) 逐项核查；<br>3. 分「必须修复 / 建议改进」输出带文件行号与替代方案的结论，不擅自重写未要求改动的模块。 |
 | **故障排查** | 复位、HardFault、无数据、链接报错 | 1. 先运行 `scripts/Check-Lh32Project.ps1`；<br>2. 对照 [sdk-errata-and-blocklist.md](./references/sdk-errata-and-blocklist.md) 症状速查表与复位源排查；<br>3. 回到对应 `docs/` 章节核对时序、时钟域与硬件跳线。 |
 
 ## 按需加载参考与工具
