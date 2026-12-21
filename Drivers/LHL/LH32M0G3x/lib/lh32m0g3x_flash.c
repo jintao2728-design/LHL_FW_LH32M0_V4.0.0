@@ -24,18 +24,22 @@ LHL_StatusTypeDef LHL_FLASH_Erase(FLASH_PAGE_t StartPage, FLASH_PAGE_t EndPage, 
 {
     uint32_t primask_bit;
     
-    if ((StartPage > EndPage) | (EndPage > FLASH_PAGE_29)) 
-        return LHL_ERROR;                               // 如果超出页面范围返回error
+    if ((StartPage > EndPage) || (EndPage > FLASH_PAGE_29)) 
+    {
+        return LHL_ERROR;                                                       // 如果超出页面范围返回error
+    }
     
+    /* 查询等待状态寄存器的PGBUSY为0 */
     if (LHL_FLASH_WaitForLastOperation(Timeout) != LHL_OK)
     {
-        return LHL_BUSY;                                // 如果之前指令未完成返回busy
+        return LHL_BUSY;
     }
        
-   /* 开始关键任务，关闭中断 */
-   primask_bit = __get_PRIMASK();
+    /* 开始关键任务，关闭中断 */
+    primask_bit = __get_PRIMASK();
     __disable_irq();
   
+
     while (StartPage <= EndPage)
     {
         LHL_FLASH_Unlock();
@@ -102,38 +106,42 @@ LHL_StatusTypeDef LHL_FLASH_Program(uint32_t Address, uint32_t* Data, uint16_t S
     uint32_t primask_bit;
     
     if (Address < FLASH_START_ADDRESS) 
-        return LHL_ERROR;                               //如果地址小于0x08000000返回error
+        return LHL_ERROR;                                                       //如果地址小于0x08000000返回error
     
-    if ((Address + Size * sizeof(Data)) > FLASH_END_ADDRESS)
-        return LHL_ERROR;                               //如果地址超出0x0801DFFF返回error
+    if ((Address + Size * sizeof(uint32_t)) > (FLASH_END_ADDRESS + 1U))
+        return LHL_ERROR;                                                       //如果地址超出0x0801DFFF返回error
     
+    /* 查询等待状态寄存器的CMDBUSY为0 */
     if (LHL_FLASH_WaitForLastOperation(Timeout) != LHL_OK)
     {
-        return LHL_BUSY;                                // 如果上次命令依然未完成返回busy
+        return LHL_BUSY;                                                        
     }
        
     /* 开始关键任务，关闭中断 */
     primask_bit = __get_PRIMASK();
     __disable_irq();
     
-    /* 1: 可以通过AHB总线写入flash，仅支持32位的数据写入 */
+    /* 通过AHB总线写入flash，仅支持32位的数据写入 */
     pFLASH->CTRL |= FLASH_CTRL_PROGRAM_EN_Msk;
-    
-    while (Size)
+
+    /* 写入数据 */
+    while (Size--)
     {
-        *(__RW uint32_t *)Address = *Data;
-        __LHL_DSB
-        __LHL_ISB
-        
-        Address += sizeof(Data);
+        *(__RW uint32_t *)Address = *Data;        
+        Address += sizeof(uint32_t);
         Data++;
-        Size--;
-        
-        while (LHL_FLASH_GetFlag(FLASH_FLAG_PGDONE) != SET)
+    }
+    __LHL_DSB
+    __LHL_ISB
+    
+    /* 查询编程是否成功 */
+    while (LHL_FLASH_GetFlag(FLASH_FLAG_PGDONE) != SET)
+    {
+        if ((Timeout--) == 0) 
         {
             pFLASH->CTRL &= ~FLASH_CTRL_PROGRAM_EN_Msk;
             __set_PRIMASK(primask_bit);
-            if ((Timeout--) == 0) return LHL_ERROR;     // 循环超次数限制返回error
+            return LHL_TIMEOUT;                                                 // 循环超次数限制返回timeout
         }
     }
     
