@@ -5,8 +5,8 @@
  * All rights reserved. Distributed under MIT license.
  * The file is encoded in UTF-8 without signature.
  * @file    main.c
- * @brief   LH32M0G3x ADC0 Differential + DMA CH0 + MACL 1024-point Q15 FFT
- *          & Power Spectrum Benchmark (8 kB SRAM In-Place Union Reuse).
+ * @brief   LH32M0G3x ADC0 Differential + DMA CH0 + MACL 1024-pt Real Q31 FFT,
+ *          Power Spectrum & 13th-order sin(pi*x) Benchmark (8 kB SRAM Reuse).
  ******************************************************************************/
 
 /* Includes ------------------------------------------------------------------*/
@@ -29,7 +29,8 @@
 #define TIM1_PULSE_62P5US           16U
 
 #define SELF_TEST_SINE_BIN          100U      /* 100 * 1 Hz = 100 Hz coherent sine */
-#define SELF_TEST_SINE_AMP_Q15      28000     /* ~0.855 full scale Q15 */
+#define SELF_TEST_SINE_AMP_Q31      0x39999999 /* ~0.45 Q31 (90% of [-0.5, +0.5) ADC scale) */
+#define SELF_TEST_SIN_POINTS        256U      /* 13th-order Horner sin(pi*x) sweep points */
 
 #define CAPTURE_TIMEOUT_LOOPS       30000000UL
 #define SYSTICK_RELOAD_MAX          0x00FFFFFFUL
@@ -58,7 +59,7 @@ static uint32_t CycleCounter_Stop(void);
 static void     Print_Cycle_Metrics(const char *tag, uint32_t sw_cyc, uint32_t macl_cyc);
 static void     Print_MACL_OverflowStatus(uint32_t cfr);
 static void     Print_PowerSpectrum(const FFT_Workspace_t *ws);
-static void     Run_SelfTest_200Hz(void);
+static void     Run_SelfTest_100Hz(void);
 
 /* Functions -----------------------------------------------------------------*/
 int main(void)
@@ -78,18 +79,18 @@ int main(void)
     /* 3. Configure UART0 (P0.1 RX / P0.2 TX, 115200-8N1) for printf output */
     UART0_Config();
 
-    /* 4. Initialize MACL hardware accelerator (AHB clock + MACL_Reset + Q15) */
-    MACL_Q15_Init();
+    /* 4. Initialize MACL hardware accelerator (AHB clock + MACL_Reset + Q31) */
+    MACL_Q31_Init();
 
     printf("\r\n================================================================\r\n");
-    printf("LH32M0G3x ADC0 + DMA + MACL 1024-pt Q15 FFT & Power Spectrum\r\n");
+    printf("LH32M0G3x ADC0 + DMA + MACL 1024-pt Real Q31 FFT & Power Spectrum\r\n");
     printf("SYSCLK/HCLK/PCLK1/PCLK2 : %lu Hz | RST(POR=%u,PIN=%u,SFT=%u,IWDG=%u)\r\n",
            (unsigned long)SystemCoreClock,
            (unsigned int)(rst_src.PORReset == SET),
            (unsigned int)(rst_src.PINReset == SET),
            (unsigned int)(rst_src.SFTReset == SET),
            (unsigned int)(rst_src.IWDGReset == SET));
-    printf("FFT Params              : N=%u, fs=%u Hz, df=%u Hz (k=0..%u)\r\n",
+    printf("FFT Params              : Real N=%u (512-pt complex Q31), fs=%u Hz, df=%u Hz (k=0..%u)\r\n",
            (unsigned int)FFT_N,
            (unsigned int)FFT_SAMPLE_RATE_HZ,
            (unsigned int)FFT_FREQ_RES_HZ,
@@ -101,10 +102,13 @@ int main(void)
            (unsigned long)MACL_A0,
            (unsigned long)MACL_ReadCFR(),
            (unsigned long)(MACL_ReadCFR() & MACL_CFS_QN_Msk));
+    printf("FFT_MACL Addr           : 0x%08lX (RAMCODE=%u)\r\n",
+           (unsigned long)(uintptr_t)FFT_Real1024_Q31_MACL,
+           (unsigned int)FFT_MACL_USE_RAMCODE);
     printf("================================================================\r\n");
 
-    /* 5. Deterministic 100 Hz built-in self-test (no extra SRAM required) */
-    Run_SelfTest_200Hz();
+    /* 5. Deterministic 100 Hz FFT/PSD + 256-pt sin(pi*x) self-test */
+    Run_SelfTest_100Hz();
 
     /* 6. Initialize REF & run one software single-conversion timing diagnostic,
      *    then configure ADC0 hardware trigger + TIM1 OC1REF + XLINK + DMAMUX + DMA.
@@ -127,15 +131,17 @@ int main(void)
     /* 7. Main acquisition and FFT benchmark loop */
     while (1)
     {
-        uint32_t sw_cycles   = 0UL;
-        uint32_t macl_cycles = 0UL;
+        uint32_t sw_fft_cyc  = 0UL;
+        uint32_t sw_psd_cyc  = 0UL;
+        uint32_t macl_fft_cyc = 0UL;
+        uint32_t macl_psd_cyc = 0UL;
         uint32_t cfr_after   = 0UL;
         uint32_t peak_val    = 0UL;
         uint16_t peak_k      = 0U;
 
         round++;
 
-        /* Frame 1: pure software Q15 1024-pt FFT timing */
+        /* Frame 1: pure software Q31 1024-pt Real FFT + PSD timing */
         if (Start_ADC0_DMA_Capture() != 0U)
         {
             printf("[ERR] Round %lu SW-frame DMA start failed\r\n", (unsigned long)round);
@@ -150,13 +156,17 @@ int main(void)
             continue;
         }
 
-        FFT_Preprocess_ADC24_To_Q15(&g_ws);
+        FFT_Preprocess_ADC24_To_Q31(&g_ws);
 
         CycleCounter_Start();
-        FFT_Radix2_Q15_SW(&g_ws);
-        sw_cycles = CycleCounter_Stop();
+        FFT_Real1024_Q31_SW(&g_ws);
+        sw_fft_cyc = CycleCounter_Stop();
 
-        /* Frame 2: MACL hardware-accelerated 1024-pt FFT + in-place power spectrum */
+        CycleCounter_Start();
+        FFT_PowerSpectrum_Q31_SW_InPlace(&g_ws);
+        sw_psd_cyc = CycleCounter_Stop();
+
+        /* Frame 2: MACL hardware-accelerated 1024-pt Real FFT + in-place power spectrum */
         if (Start_ADC0_DMA_Capture() != 0U)
         {
             printf("[ERR] Round %lu MACL-frame DMA start failed\r\n", (unsigned long)round);
@@ -171,14 +181,16 @@ int main(void)
             continue;
         }
 
-        FFT_Preprocess_ADC24_To_Q15(&g_ws);
+        FFT_Preprocess_ADC24_To_Q31(&g_ws);
 
         MACL_ClearFlags();
         CycleCounter_Start();
-        FFT_Radix2_Q15_MACL(&g_ws);
-        macl_cycles = CycleCounter_Stop();
+        FFT_Real1024_Q31_MACL(&g_ws);
+        macl_fft_cyc = CycleCounter_Stop();
 
-        FFT_PowerSpectrum_MACL_InPlace(&g_ws);
+        CycleCounter_Start();
+        FFT_PowerSpectrum_Q31_MACL_InPlace(&g_ws);
+        macl_psd_cyc = CycleCounter_Stop();
         cfr_after = MACL_ReadCFR();
 
         peak_k = FFT_FindPeakBin(&g_ws, &peak_val);
@@ -189,7 +201,8 @@ int main(void)
                (unsigned int)(peak_k * FFT_FREQ_RES_HZ),
                (unsigned long)peak_val,
                (unsigned long)g_ws.mag_sq[0]);
-        Print_Cycle_Metrics("ADC-FFT", sw_cycles, macl_cycles);
+        Print_Cycle_Metrics("ADC-FFT", sw_fft_cyc, macl_fft_cyc);
+        Print_Cycle_Metrics("ADC-PSD", sw_psd_cyc, macl_psd_cyc);
         Print_MACL_OverflowStatus(cfr_after);
         Print_PowerSpectrum(&g_ws);
 
@@ -198,53 +211,116 @@ int main(void)
     }
 }
 
-/* Built-in deterministic 200 Hz (k=100) self-test to verify SW vs MACL parity */
-static void Run_SelfTest_200Hz(void)
+/* Built-in deterministic 100 Hz (k=100) Real Q31 FFT/PSD + 256-pt sin(pi*x) self-test */
+static void Run_SelfTest_100Hz(void)
 {
-    uint32_t sw_cycles   = 0UL;
-    uint32_t macl_cycles = 0UL;
-    uint32_t cfr_after   = 0UL;
-    uint32_t sw_peak_val = 0UL;
-    uint32_t hw_peak_val = 0UL;
-    uint16_t sw_peak_k   = 0U;
-    uint16_t hw_peak_k   = 0U;
+    uint32_t sw_fft_cyc   = 0UL;
+    uint32_t sw_psd_cyc   = 0UL;
+    uint32_t macl_fft_cyc = 0UL;
+    uint32_t macl_psd_cyc = 0UL;
+    uint32_t sw_sin_cyc   = 0UL;
+    uint32_t macl_sin_cyc = 0UL;
+    uint32_t cfr_after    = 0UL;
+    uint32_t cfr_sin      = 0UL;
+    uint32_t sw_peak_val  = 0UL;
+    uint32_t hw_peak_val  = 0UL;
+    uint32_t peak_diff    = 0UL;
+    uint32_t max_sin_diff = 0UL;
+    int32_t  sw_sin_sum   = 0;
+    int32_t  hw_sin_sum   = 0;
+    uint16_t sw_peak_k    = 0U;
+    uint16_t hw_peak_k    = 0U;
+    uint32_t i;
 
-    printf("\r\n--- Self-Test: Coherent %u Hz (k=%u) Q15 Sine ---\r\n",
+    printf("\r\n--- Self-Test 1: Coherent %u Hz (k=%u) Real Q31 Sine ---\r\n",
            (unsigned int)(SELF_TEST_SINE_BIN * FFT_FREQ_RES_HZ),
            (unsigned int)SELF_TEST_SINE_BIN);
 
-    /* 1. Pure software Q15 FFT */
-    FFT_GenerateTestSine_Q15(&g_ws, SELF_TEST_SINE_BIN, SELF_TEST_SINE_AMP_Q15);
+    /* 1. Pure software Q31 Real FFT + PSD */
+    FFT_GenerateTestSine_Q31(&g_ws, SELF_TEST_SINE_BIN, SELF_TEST_SINE_AMP_Q31);
     CycleCounter_Start();
-    FFT_Radix2_Q15_SW(&g_ws);
-    sw_cycles = CycleCounter_Stop();
-    FFT_PowerSpectrum_MACL_InPlace(&g_ws);
+    FFT_Real1024_Q31_SW(&g_ws);
+    sw_fft_cyc = CycleCounter_Stop();
+    CycleCounter_Start();
+    FFT_PowerSpectrum_Q31_SW_InPlace(&g_ws);
+    sw_psd_cyc = CycleCounter_Stop();
     sw_peak_k = FFT_FindPeakBin(&g_ws, &sw_peak_val);
 
-    /* 2. MACL hardware-accelerated Q15 FFT */
-    FFT_GenerateTestSine_Q15(&g_ws, SELF_TEST_SINE_BIN, SELF_TEST_SINE_AMP_Q15);
+    /* 2. MACL hardware-accelerated Q31 Real FFT + PSD */
+    FFT_GenerateTestSine_Q31(&g_ws, SELF_TEST_SINE_BIN, SELF_TEST_SINE_AMP_Q31);
     MACL_ClearFlags();
     CycleCounter_Start();
-    FFT_Radix2_Q15_MACL(&g_ws);
-    macl_cycles = CycleCounter_Stop();
-    FFT_PowerSpectrum_MACL_InPlace(&g_ws);
+    FFT_Real1024_Q31_MACL(&g_ws);
+    macl_fft_cyc = CycleCounter_Stop();
+    CycleCounter_Start();
+    FFT_PowerSpectrum_Q31_MACL_InPlace(&g_ws);
+    macl_psd_cyc = CycleCounter_Stop();
     cfr_after = MACL_ReadCFR();
     hw_peak_k = FFT_FindPeakBin(&g_ws, &hw_peak_val);
+
+    peak_diff = (sw_peak_val >= hw_peak_val) ? (sw_peak_val - hw_peak_val) : (hw_peak_val - sw_peak_val);
 
     printf("SW   Peak  : k=%u (%u Hz), mag_sq=%lu\r\n",
            (unsigned int)sw_peak_k,
            (unsigned int)(sw_peak_k * FFT_FREQ_RES_HZ),
            (unsigned long)sw_peak_val);
-    printf("MACL Peak  : k=%u (%u Hz), mag_sq=%lu\r\n",
+    printf("MACL Peak  : k=%u (%u Hz), mag_sq=%lu (diff=%lu)\r\n",
            (unsigned int)hw_peak_k,
            (unsigned int)(hw_peak_k * FFT_FREQ_RES_HZ),
-           (unsigned long)hw_peak_val);
-    Print_Cycle_Metrics("SELFTEST", sw_cycles, macl_cycles);
+           (unsigned long)hw_peak_val,
+           (unsigned long)peak_diff);
+    Print_Cycle_Metrics("SELFTEST-FFT", sw_fft_cyc, macl_fft_cyc);
+    Print_Cycle_Metrics("SELFTEST-PSD", sw_psd_cyc, macl_psd_cyc);
     Print_MACL_OverflowStatus(cfr_after);
+
+    /* 3. 13th-order Q31 sin(pi*x) Horner polynomial benchmark (256 points) */
+    printf("\r\n--- Self-Test 2: %u-pt Q31 sin(pi*x) 13th-order Horner ---\r\n",
+           (unsigned int)SELF_TEST_SIN_POINTS);
+
+    CycleCounter_Start();
+    for (i = 0U; i < SELF_TEST_SIN_POINTS; i++)
+    {
+        int32_t x = (int32_t)((uint32_t)i << 24);
+        sw_sin_sum = (int32_t)((uint32_t)sw_sin_sum + (uint32_t)SW_Sin_Q31(x));
+    }
+    sw_sin_cyc = CycleCounter_Stop();
+
+    MACL_ClearFlags();
+    CycleCounter_Start();
+    for (i = 0U; i < SELF_TEST_SIN_POINTS; i++)
+    {
+        int32_t x = (int32_t)((uint32_t)i << 24);
+        hw_sin_sum = (int32_t)((uint32_t)hw_sin_sum + (uint32_t)MACL_Sin_Q31(x));
+    }
+    macl_sin_cyc = CycleCounter_Stop();
+    cfr_sin = MACL_ReadCFR();
+
+    for (i = 0U; i < SELF_TEST_SIN_POINTS; i++)
+    {
+        int32_t  x  = (int32_t)((uint32_t)i << 24);
+        int32_t  ys = SW_Sin_Q31(x);
+        int32_t  yh = MACL_Sin_Q31(x);
+        uint32_t d  = (ys >= yh) ? (uint32_t)((int64_t)ys - (int64_t)yh)
+                                 : (uint32_t)((int64_t)yh - (int64_t)ys);
+        if (d > max_sin_diff)
+        {
+            max_sin_diff = d;
+        }
+    }
+
+    printf("SIN Check  : sw_sum=%ld, hw_sum=%ld, max_diff=%lu LSB\r\n",
+           (long)sw_sin_sum,
+           (long)hw_sin_sum,
+           (unsigned long)max_sin_diff);
+    Print_Cycle_Metrics("SELFTEST-SIN", sw_sin_cyc, macl_sin_cyc);
+    Print_MACL_OverflowStatus(cfr_sin);
 
     if ((sw_peak_k == SELF_TEST_SINE_BIN) &&
         (hw_peak_k == SELF_TEST_SINE_BIN) &&
-        ((cfr_after & (MACL_CFS_DMVF_Msk | MACL_CFS_ACVF_Msk)) == 0UL))
+        (peak_diff <= 4UL) &&
+        (max_sin_diff <= 8UL) &&
+        ((cfr_after & (MACL_CFS_DMVF_Msk | MACL_CFS_ACVF_Msk)) == 0UL) &&
+        ((cfr_sin & (MACL_CFS_DMVF_Msk | MACL_CFS_ACVF_Msk)) == 0UL))
     {
         printf("SELFTEST   : PASS\r\n");
     }
