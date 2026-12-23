@@ -2,16 +2,12 @@
 
 > 本文档内容全部核对自 `docs/README.md` 及 `Drivers/LHL/LH32M0G3x/{inc,lib}`、`Device/LH32M0G3x/` 源码。编写或审查代码时，凡命中本表项一律视为缺陷并按替代方案绕行。
 
----
-
 ## 1. 致命缺陷（必引发 HardFault 或数据损坏）
 
 | 模块 | 缺陷符号 / 场景 | 源码根因 | 正确替代方案 |
 | :--- | :--- | :--- | :--- |
 | **EEPROM** | `LHL_EEPROM_Init()`（全新全擦除芯片首次运行） | `lh32m0g3x_eeprom.c` 在 `EEPROM_STATE_INIT` 分支把读出的 `0xFFFFFFFF` 内容值当成 Flash 地址写入，**必触发 HardFault** | 先用 `docs/28_LH32M0G_EEPROM.md` 中的 `EEPROM_SafeInit()` 检查并格式化 PageA（写 Version 与 Valid Magic），再交由 `LHL_EEPROM_Init()` 接管；禁用虚拟地址 `0xFF` 与哨兵数据 `0x00FFFFFF` |
 | **FLASH** | `LHL_FLASH_Program(..., Size > 1, ...)` | `lh32m0g3x_flash.c` 在 `while (LHL_FLASH_GetFlag(FLASH_FLAG_PGDONE) != SET)` 循环内提前清除了 `PROGRAM_EN` 并恢复全局中断，多字写入异常 | 关中断 + `__LHL_FLASH_PROGRAM_ENABLE()` 后循环调用 `LHL_FLASH_ProgramWord()` 逐字等待 `PGDONE`，或直接使用 `docs/27_LH32M0G_FLASH.md` 中的 `FLASH_ProgramWords_Safe()`；写前必须先按页擦除且 4 字节对齐 |
-
----
 
 ## 2. 严重源码 Bug（功能静默失效或写脏寄存器）
 
@@ -33,8 +29,8 @@
 | **SPI** | `LHL_SPI_ITConfig(pSPIx, it1 \| it2, ...)` | 源码用编码字节 `itpos = SPI_IT >> 4` 位置解码（形参是单值编码而非位标志集），合并传入会丢失 `RXNE` 等中断 | 逐个中断源分开调用 `LHL_SPI_ITConfig()` |
 | **DAC** | `LHL_DAC_Init(&DAC_Init)` | 8 个结构体字段无掩码左移按位或后整字覆写 `pDAC->CTRL`，未初始化栈垃圾会污染控制位，且会原地改写结构体 | 调用前必须 `memset(&DAC_Init, 0, sizeof(DAC_Init))` 并显式赋值全部 8 个字段，不可传 `const` 结构体 |
 | **MCAL** | `MACL_*mul*()` | 未开 `MCALEN` 时钟、无返回值、内部调 `printf`、未加 `volatile` | 生产环境使用 `docs/30_LH32M0G_MCAL.md` 安全封装；**禁用** `lh32m0g3x.h` 末尾错误的 `ADDR_MACL_* (0x400234xx)`，正确基址是 `pMACL (0x40024000)` |
-
----
+| **DMA** | `LHL_DMA_GenerateTCD()`（`DMA_DIRECT_MODE` 且 `Repetition` 含 Bit `9` 或 `10`，如 `512~2047`） | `lh32m0g3x_dma.c:226-227` 在 Direct 分支用 `~(ELINK_Msk \| LINKCH_Msk)`（`~0x8600`）误清 `BITER/CITER` 的 Bit `[10:9]`，`1024 (0x0400)` 会被静默清零，启动即触发硬件 `NCE` 错误 | 每次 `LHL_DMA_Init()` 后手动回写 15-bit descriptor：`des->DMA_DESN_BITER_ELINKYES = rep & DMA_BITER_ELINKNO_BITER_Msk; des->DMA_DESN_CITER_ELINKYES = cnt; pDMA_CONTROL->DMA_CERR = (uint8_t)ch;` |
+| **FLASH** | 清零 `pFLASH->CTRL.CACHE_EN` 开启 128 B Flash Cache（32 MHz XIP） | 实板 32 MHz XIP 下开启 Cache 会在循环取指时跑飞跳回入口（外设未硬件复位，如 `MACL->CFR` 仍保留 `MAC=1`）；全仓 80+ 官方例程均保持复位默认 `CACHE_EN = 1`（关闭） | 严禁清零 `FLASH_CTRL_CACHE_EN_Msk`；热函数/高频中断提速须放入 SRAM（`RAMCODE` / `.ramfunc`）执行 |
 
 ## 3. 有声明无实现的禁用符号（调用即报错或死链）
 
@@ -55,8 +51,6 @@
 - **OWI**：不存在 `lh32m0g3x_owi.c` 与任何 `LHL_OWI_*` 函数
 - **GPIO**：`GPIO_PIN_8~15`、`GPIO_PIN_All` 在 `lh32m0g3x_gpio.h:108-116` 有定义（不在“未定义”之列），但本芯片各端口仅 8 脚且 `LHL_GPIO_Init()` 存在 `pinpos*4 >= 32` 移位越界风险，引用前须按端口核对；`GPIO_Speed_2MHz/25MHz/50MHz/100MHz` 虽在 `lh32m0g3x_gpio.h:44-47` 有旧别名宏定义，但其展开目标 `GPIO_Low/Medium/Fast/High_Speed` 全库未定义，展开仍编译报错（请使用 `GPIO_InitTypeDef.Current = GPIO_CURRENT_2mA/4mA/8mA/16mA`）
 
----
-
 ## 4. 拼写差异与命名陷阱（必须逐字符照抄 SDK 原样）
 
 | 常见误写 | SDK 真实精确符号 | 所在位置 / 后果 |
@@ -73,8 +67,6 @@
 | `USE_LHL_PRINTF` | **`LHL_UART_PRINTF`**（如 `#define LHL_UART_PRINTF pUART0`） | `lh32m0g3x_lhl.c` 实际判断宏 + Keil `Use MicroLIB` |
 | `pMIO` | **`MIO`** | `lh32m0g3x_mio.h` |
 
----
-
 ## 5. 常见故障症状快速排障
 
 | 现象 | 首查原因链 |
@@ -88,9 +80,10 @@
 | **辅助模拟控制（IEXC/Bias/Temp/Burnout）完全无效** | 在 `LHL_REF_Init()` / `LHL_ADC_Init()` 之前调用，此时 `RCC_APB2ENR_AFEEN_Msk` 尚未开启 |
 | **`printf` 无任何输出** | 1. 误用 `USE_LHL_PRINTF`（应为 `LHL_UART_PRINTF`）；2. Keil 未勾选 `Use MicroLIB`；3. 波特率不满足 `< PCLKx / 16` |
 | **RS485 发送最后 1~2 字节丢失/乱码** | 只判断了 `TXE`/`THRE` 就拉低 DE/RE，必须轮询等待 `LHL_UART_GetFlag(pUARTx, UART_FLAG_TEMT) == SET` |
-| **链接报错 Undefined symbol `LHL_MIO_*` / `LHL_XLINK_*` / `qfp_*`** | `Template_Minimal.uvprojx` 的 `lhl` 组默认不含 `lh32m0g3x_mio.c`、`lh32m0g3x_xlink.c` 与 `qfplib-m0-full.a`，需手动加入工程组 |
-
----
+| **链接报错 Undefined symbol `LHL_MIO_*` / `LHL_XLINK_*` / `qfp_*`** | 常见基础模板的 `.uvprojx` 中 `lhl` 组默认不含 `lh32m0g3x_mio.c`、`lh32m0g3x_xlink.c` 与 `qfplib-m0-full.a`，需手动加入工程组 |
+| **DMA Direct 模式 `Repetition = 1024`（或含 Bit 9/10）超时且搬运 0 点** | `lh32m0g3x_dma.c:226-227` 误清 `BITER/CITER` Bit `[10:9]` 导致 `CITER == 0` 触发 `NCE` 错误；调 `LHL_DMA_Init()` 后须手动回写 `DESn->DMA_DESN_BITER_ELINKYES/CITER_ELINKYES` 并清 `DMA_CERR` |
+| **程序循环重打开机横幅但复位源未变（外设状态位残留）** | 非硬件复位，检查是否误清了 `pFLASH->CTRL.CACHE_EN` 开启了片上 Flash Cache 导致 32 MHz XIP 取指跑飞；保持 `CACHE_EN = 1` 默认值 |
+| **ADC 硬件触发单次转换时频谱主频翻倍（实际采样率腰斩）** | 单次硬件触发每次复位调制器/Sinc 滤波器，即使 `ADC_SPS_7813` 冷启动建立时间也 `> 488.28 us`；`2048 Hz` 触发会隔拍丢脉冲。单次硬件触发率应 `<= 1024 Hz`（或改用连续转换模式） |
 
 ## 6. 七遍复核增补（原文档未载，2026-12-04 七遍复核发现）
 
